@@ -207,6 +207,11 @@ def call_http_json(spec: dict[str, Any], text: str, source_lang: str, target_lan
     method = (spec.get("method") or "GET").upper()
     url = fill_templates(spec["url"], variables)
     headers = fill_templates(spec.get("headers", {}), variables)
+    if spec.get("api_key_env"):
+        token = os.environ.get(str(spec["api_key_env"]), "").strip()
+        if not token:
+            raise ValueError("Translation API credential is not configured")
+        headers["Authorization"] = "Bearer " + token
     query = fill_templates(spec.get("query", {}), variables)
     json_body = fill_templates(spec.get("json_body"), variables)
     encoded_url = url
@@ -219,9 +224,15 @@ def call_http_json(spec: dict[str, Any], text: str, source_lang: str, target_lan
     request = Request(encoded_url, data=body_bytes, headers=headers, method=method)
     with urlopen(request, timeout=timeout_seconds) as response:
         payload = json.loads(response.read().decode("utf-8"))
+    if spec.get("require_complete") and isinstance(payload, dict):
+        choices = payload.get("choices") or []
+        if not choices or choices[0].get("finish_reason") != "stop":
+            raise ValueError("Incomplete translation response")
     value = json_path_get(payload, spec["response_json_path"])
     if not isinstance(value, str):
         raise ValueError("translation response_json_path must resolve to a string")
+    if not value.strip():
+        raise ValueError("Empty translation response")
     return value.strip()
 
 
@@ -577,6 +588,75 @@ def _localize_tencent_with_nvidia_batch_fallback(
     return output
 
 
+def _localize_with_configured_fallbacks(
+    records: list[dict[str, Any]],
+    config: dict[str, Any],
+    *,
+    max_sentences: int,
+    output_path: Path | None,
+) -> list[dict[str, Any]]:
+    """Reuse existing HTTP and chat translators; only retry unresolved records."""
+    completed: dict[int, tuple[str, str]] = {}
+    remaining = list(enumerate(records))
+    runtime = config.get("runtime") or {}
+    limit = max(1, int(runtime.get("disable_primary_after_failures", 2)))
+    stages = [{"label": "Hy-MT2", "provider": "http-json"}] + config["fallback_chain"]
+    for stage in stages:
+        if not remaining:
+            break
+        label = str(stage["label"])
+        provider = str(stage["provider"])
+        try:
+            if "config_path" in stage:
+                cfg = load_yaml_file(expand_config_value(stage["config_path"]))
+                if not isinstance(cfg, dict):
+                    raise ValueError("Invalid translation fallback configuration")
+            else:
+                cfg = config
+            if provider == "nvidia-chat":
+                translated = translate_records_with_nvidia([r for _, r in remaining], cfg)
+                if len(translated) != len(remaining):
+                    raise ValueError("Fallback result count mismatch")
+                glossary = load_glossary(cfg)
+                failed = []
+                for (index, record), fields in zip(remaining, translated):
+                    title, summary = normalize_nvidia_localization(record, fields, glossary, max_sentences)
+                    if title.strip() and summary.strip():
+                        completed[index] = title, summary
+                    else:
+                        failed.append((index, record))
+                remaining = failed
+            elif provider in {"http-json", "tencent-tmt"}:
+                failed = []
+                consecutive = 0
+                for index, record in remaining:
+                    if consecutive >= limit:
+                        failed.append((index, record))
+                        continue
+                    try:
+                        title, summary = localize_record(record, provider, cfg)
+                        if not title.strip() or not summary.strip():
+                            raise ValueError("Empty localized record")
+                        completed[index] = title, summary
+                        consecutive = 0
+                    except Exception as exc:
+                        consecutive += 1
+                        failed.append((index, record))
+                        print(f"[translate] {label} failed: {type(exc).__name__}; trying fallback")
+                remaining = failed
+            else:
+                raise ValueError("Unsupported translation fallback")
+        except Exception as exc:
+            print(f"[translate] {label} unavailable: {type(exc).__name__}; trying fallback")
+        print(f"[translate] stage={label} completed={len(completed)} remaining={len(remaining)}")
+    if remaining and not runtime.get("continue_on_error", True):
+        raise RuntimeError("Translation providers exhausted")
+    output = _build_localized_output(records, completed, max_sentences)
+    if output_path is not None:
+        write_jsonl(output_path, output)
+    return output
+
+
 def localize_records(
     records: list[dict[str, Any]],
     provider: str,
@@ -592,6 +672,10 @@ def localize_records(
     checkpoint_every_records = max(1, int(runtime_config.get("checkpoint_every_records", 1)))
 
     primary_provider = normalize_provider_name(provider) or "placeholder"
+    if primary_provider == "http-json" and config.get("fallback_chain"):
+        return _localize_with_configured_fallbacks(
+            records, config, max_sentences=max_sentences, output_path=output_path,
+        )
     fallback_provider = ""
     fallback_already_attempted = bool(config.get("_fallback_attempted"))
     if primary_provider == "nvidia-chat" and not fallback_already_attempted:

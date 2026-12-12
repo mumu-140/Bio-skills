@@ -21,6 +21,38 @@ def load_module():
 
 
 class TranslationHttpTest(unittest.TestCase):
+    def test_hy_mt_primary_skips_all_fallbacks(self) -> None:
+        module = load_module()
+        records = [{"title_en": "Synthetic title", "abstract": "Synthetic abstract"}]
+        config = {"fallback_chain": [{"label": "Cloudflare", "provider": "nvidia-chat", "config_path": "fallback.yaml"}]}
+        with mock.patch.object(module, "localize_record", return_value=("合成标题", "合成摘要")) as primary, mock.patch.object(module, "load_yaml_file") as load:
+            result = module.localize_records(records, "http-json", config)
+        primary.assert_called_once()
+        load.assert_not_called()
+        self.assertEqual(result[0]["title_zh"], "合成标题")
+
+    def test_hy_mt_fallbacks_preserve_successful_records_and_order(self) -> None:
+        module = load_module()
+        records = [{"title_en": "A", "abstract": "a"}, {"title_en": "B", "abstract": "b"}]
+        config = {"fallback_chain": [
+            {"label": "Cloudflare", "provider": "nvidia-chat", "config_path": "cloud.yaml"},
+            {"label": "NVIDIA", "provider": "nvidia-chat", "config_path": "nvidia.yaml"},
+            {"label": "Tencent", "provider": "tencent-tmt", "config_path": "tencent.yaml"},
+        ]}
+        def translate(record, provider, cfg, **kwargs):
+            if provider == "http-json":
+                if record["title_en"] == "A":
+                    return "甲", "摘要甲"
+                raise RuntimeError("Synthetic primary failure")
+            self.assertEqual(provider, "tencent-tmt")
+            self.assertEqual(record["title_en"], "B")
+            return "乙", "摘要乙"
+        with mock.patch.object(module, "localize_record", side_effect=translate), mock.patch.object(module, "load_yaml_file", return_value={}), mock.patch.object(module, "translate_records_with_nvidia", side_effect=RuntimeError("Synthetic chat outage")) as chat:
+            result = module.localize_records(records, "http-json", config)
+        self.assertEqual(chat.call_count, 2)
+        self.assertTrue(all(call.args[0] == [records[1]] for call in chat.call_args_list))
+        self.assertEqual([r["title_zh"] for r in result], ["甲", "乙"])
+
     def test_http_json_provider_localizes_title_and_summary(self) -> None:
         module = load_module()
         record = {
